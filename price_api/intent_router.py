@@ -1,230 +1,198 @@
-# intent_router.py
-# CropEx — Intelligent WhatsApp intent classifier
-# Drop this into your FastAPI app and wire /webhook to route_message()
-
-import re
-import os
 import json
-import httpx
+import logging
+import re
+from dataclasses import dataclass
 from enum import Enum
-from dataclasses import dataclass, field
-from typing import Optional
+from typing import Literal, Optional
 
-# ─── Enums & Data ────────────────────────────────────────────────────────────
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+from commodities import BY_SYMBOL, COMMODITIES, CROP_MAP
+from gemini_client import gemini
+
+logger = logging.getLogger(__name__)
+
 
 class Intent(str, Enum):
-    GREETING    = "GREETING"
+    GREETING = "GREETING"
     PRICE_QUERY = "PRICE_QUERY"
-    SELL_ORDER  = "SELL_ORDER"
-    BUY_ORDER   = "BUY_ORDER"
-    UNKNOWN     = "UNKNOWN"
+    SELL_ORDER = "SELL_ORDER"
+    BUY_ORDER = "BUY_ORDER"
+    UNKNOWN = "UNKNOWN"
 
-# Swahili + English → canonical exchange symbol
-CROP_MAP: dict[str, str] = {
-    # Maize
-    "maize": "MAIZE", "corn": "MAIZE", "mahindi": "MAIZE",
-    # Tomatoes
-    "tomatoes": "TOMATO", "tomato": "TOMATO", "nyanya": "TOMATO",
-    # Potatoes
-    "potatoes": "POTATO", "potato": "POTATO", "viazi": "POTATO",
-    # Beans
-    "beans": "BEANS", "bean": "BEANS", "maharagwe": "BEANS",
-    # Wheat
-    "wheat": "WHEAT", "ngano": "WHEAT",
-    # Rice
-    "rice": "RICE", "mchele": "RICE", "wali": "RICE",
-    # Sorghum
-    "sorghum": "SORGHUM", "mtama": "SORGHUM",
-    # Onions
-    "onions": "ONION", "onion": "ONION", "vitunguu": "ONION",
-    # Cassava
-    "cassava": "CASSAVA", "muhogo": "CASSAVA",
-}
 
 GREETINGS = {
-    "hi", "hello", "hey", "hei",          # English
-    "jambo", "habari", "mambo", "sasa",    # Swahili
+    "hi", "hello", "hey", "hei",
+    "jambo", "habari", "mambo", "sasa",
     "niaje", "salama", "vipi", "uko",
 }
 
-PRICE_KEYWORDS = {"price", "bei", "cost", "thamani", "ngapi", "how much", "market", "rate"}
+PRICE_KEYWORDS = {"price", "bei", "cost", "thamani", "ngapi", "market", "rate"}
 
 MENU_TEXT = (
-    "👋 *CropEx* — Your Smart Market / Soko Lako\n"
-    "━━━━━━━━━━━━━━\n"
-    "📊 *Check prices / Angalia bei:*\n"
-    "  'Price of maize' / 'Bei ya mahindi'\n\n"
-    "💰 *Sell crops / Uza mazao:*\n"
+    "*CropEx* - Your Smart Market / Soko Lako\n\n"
+    "*Check prices / Angalia bei:*\n"
+    "  'Price of onions' / 'Bei ya vitunguu'\n\n"
+    "*Sell crops / Uza mazao:*\n"
     "  'Sell 50 bags of maize' / 'Uza magunia 50 ya mahindi'\n\n"
-    "🛒 *Buy crops / Nunua mazao:*\n"
+    "*Buy crops / Nunua mazao:*\n"
     "  'Buy 10 bags of potatoes' / 'Nunua magunia 10 ya viazi'\n\n"
-    "🌾 *Supported crops / Mazao yanayoungwa mkono:*\n"
-    "Maize/Mahindi • Tomatoes/Nyanya\n"
-    "Potatoes/Viazi • Beans/Maharagwe\n"
-    "Wheat/Ngano • Rice/Mchele\n"
-    "━━━━━━━━━━━━━━\n"
-    "_Powered by CropEx Exchange_ 🌱"
+    "*Price forecasts / Utabiri wa bei:*\n"
+    "Onions/Vitunguu, Tomatoes/Nyanya, Potatoes/Viazi,\n"
+    "Kale/Sukuma, Cabbage/Kabichi, Bananas/Ndizi\n\n"
+    "_Powered by CropEx Exchange_"
 )
 
-# ─── Dataclass ───────────────────────────────────────────────────────────────
 
 @dataclass
 class ParsedIntent:
-    intent:   Intent
-    symbol:   Optional[str]   = None
+    intent: Intent
+    symbol: Optional[str] = None
     quantity: Optional[float] = None
-    unit:     Optional[str]   = None
-    raw_text: str             = ""
-    via_llm:  bool            = False   # flag if Claude fallback was used
+    unit: Optional[str] = None
+    raw_text: str = ""
+    via_llm: bool = False
 
-# ─── Rule-based parser ───────────────────────────────────────────────────────
+
+VERB_RE = re.compile(r"\b(sell|buy|uza|nunua)\b")
+QUANTITY_RE = re.compile(
+    r"(?<![\d,.\-])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?!\d|,\d)"
+    r"\s*(?:(bags?|sacks?|magunia|gunia|kgs?|tonnes?|crates?)\b)?"
+)
+SWAHILI_BAG_RE = re.compile(r"\b(?:magunia|gunia)\s*$")
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z']+", text.lower())
+
 
 def _find_crop(text: str) -> Optional[str]:
-    for word in text.lower().split():
-        if word in CROP_MAP:
-            return CROP_MAP[word]
-    return None
+    return next((CROP_MAP[w] for w in _words(text) if w in CROP_MAP), None)
 
-TRADE_RE = re.compile(
-    r'\b(sell|buy|uza|nunua)\b'                      # action verb
-    r'.*?(\d+(?:\.\d+)?)\s*'                         # quantity
-    r'(bags?|sacks?|kg|kgs|tonnes?|crates?)?\s*'     # optional unit
-    r'(?:of\s+)?([a-z]+)',                            # crop word
-    re.IGNORECASE
-)
+
+def _parse_quantity(text: str) -> tuple[Optional[float], Optional[str]]:
+    match = QUANTITY_RE.search(text)
+    if not match:
+        return None, None
+    quantity = float(match.group(1).replace(",", ""))
+    if quantity <= 0:
+        return None, None
+    unit = match.group(2)
+    if unit in ("magunia", "gunia") or (not unit and SWAHILI_BAG_RE.search(text[:match.start()])):
+        unit = "bags"
+    return quantity, unit or "bags"
+
 
 def rule_based_parse(text: str) -> Optional[ParsedIntent]:
     t = text.strip().lower()
-    tokens = set(t.split())
+    tokens = set(_words(t))
+    asks_price = bool(tokens & PRICE_KEYWORDS) or "how much" in t
 
-    # 1. Greeting
-    if tokens & GREETINGS or t in GREETINGS:
+    verb = VERB_RE.search(t)
+    if verb:
+        rest = t[verb.end():]
+        quantity, unit = _parse_quantity(rest)
+        if quantity is not None or not asks_price:
+            intent = Intent.SELL_ORDER if verb.group(1) in ("sell", "uza") else Intent.BUY_ORDER
+            return ParsedIntent(
+                intent=intent,
+                symbol=_find_crop(rest) or _find_crop(t),
+                quantity=quantity,
+                unit=unit,
+                raw_text=text,
+            )
+
+    symbol = _find_crop(t)
+    if asks_price or symbol:
+        return ParsedIntent(intent=Intent.PRICE_QUERY, symbol=symbol, raw_text=text)
+
+    if tokens & GREETINGS:
         return ParsedIntent(intent=Intent.GREETING, raw_text=text)
 
-    # 2. Trade order: sell/buy X bags of CROP
-    match = TRADE_RE.search(t)
-    if match:
-        verb, qty, unit, crop_word = match.groups()
-        intent = Intent.SELL_ORDER if verb.lower() in ("sell", "uza") else Intent.BUY_ORDER
-        return ParsedIntent(
-            intent=intent,
-            symbol=CROP_MAP.get(crop_word),
-            quantity=float(qty),
-            unit=unit or "bags",
-            raw_text=text,
-        )
+    return None
 
-    # 3. Price query
-    if tokens & PRICE_KEYWORDS:
-        return ParsedIntent(
-            intent=Intent.PRICE_QUERY,
-            symbol=_find_crop(t),
-            raw_text=text,
-        )
 
-    # 4. Bare crop name → treat as price query
-    sym = _find_crop(t)
-    if sym:
-        return ParsedIntent(intent=Intent.PRICE_QUERY, symbol=sym, raw_text=text)
+class LLMIntent(BaseModel):
+    intent: Intent
+    symbol: Optional[Literal[tuple(c.symbol for c in COMMODITIES)]] = None
+    quantity: Optional[float] = Field(None, gt=0, allow_inf_nan=False)
+    unit: Optional[Literal["bags", "kg", "tonnes", "crates"]] = None
 
-    return None  # hand off to LLM fallback
+    @field_validator("symbol", "quantity", "unit", mode="before")
+    @classmethod
+    def null_string(cls, value):
+        return None if value == "null" else value
 
-# ─── Claude fallback (handles fuzzy / Swahili-heavy inputs) ──────────────────
 
 FALLBACK_PROMPT_TEMPLATE = """You are an intent parser for CropEx, an agricultural trading platform in Kenya.
 
 Classify this farmer WhatsApp message: "{text}"
 
 Return ONLY valid JSON, no markdown, no explanation:
-{{"intent": "GREETING|PRICE_QUERY|SELL_ORDER|BUY_ORDER|UNKNOWN", "symbol": "MAIZE|TOMATO|POTATO|BEANS|WHEAT|RICE|SORGHUM|ONION|CASSAVA|null", "quantity": number_or_null, "unit": "bags|kg|tonnes|crates|null"}}
+{{"intent": "GREETING|PRICE_QUERY|SELL_ORDER|BUY_ORDER|UNKNOWN", "symbol": "{symbols}|null", "quantity": number_or_null, "unit": "bags|kg|tonnes|crates|null"}}
 
-Swahili: mahindi=MAIZE, nyanya=TOMATO, viazi=POTATO, maharagwe=BEANS, ngano=WHEAT, mchele=RICE, mtama=SORGHUM, vitunguu=ONION, muhogo=CASSAVA. uza=sell, nunua=buy"""
+Swahili: mahindi=MAIZE, nyanya=TOMATO, viazi=POTATO, maharagwe=BEANS, ngano=WHEAT, mchele=RICE, mtama=SORGHUM, vitunguu=ONION, muhogo=CASSAVA, sukuma=KALE, kabichi=CABBAGE, ndizi=BANANA. uza=sell, nunua=buy"""
+
 
 async def llm_fallback(text: str) -> ParsedIntent:
-    from gemini_client import gemini
-    
-    prompt = FALLBACK_PROMPT_TEMPLATE.format(text=text)
+    prompt = FALLBACK_PROMPT_TEMPLATE.format(text=text, symbols="|".join(BY_SYMBOL))
     raw = await gemini(prompt, max_tokens=80)
-    
     if not raw:
         return ParsedIntent(intent=Intent.UNKNOWN, raw_text=text)
-    
+
     try:
-        # Strip markdown fences if Gemini wraps in ```json
         clean = raw.replace("```json", "").replace("```", "").strip()
-        parsed = json.loads(clean)
-        return ParsedIntent(
-            intent=Intent(parsed.get("intent", "UNKNOWN")),
-            symbol=parsed.get("symbol"),
-            quantity=parsed.get("quantity"),
-            unit=parsed.get("unit"),
-            raw_text=text,
-            via_llm=True,
-        )
-    except Exception:
+        parsed = LLMIntent.model_validate(json.loads(clean))
+    except (json.JSONDecodeError, ValidationError) as exc:
+        logger.warning("Gemini intent reply rejected: %s", type(exc).__name__)
         return ParsedIntent(intent=Intent.UNKNOWN, raw_text=text)
 
-# ─── Main entry point ────────────────────────────────────────────────────────
+    return ParsedIntent(raw_text=text, via_llm=True, **parsed.model_dump())
+
 
 async def parse_intent(text: str) -> ParsedIntent:
-    """
-    Try rule-based first (zero latency).
-    Fall back to Claude Haiku only when rules can't classify.
-    """
+    """Rules first; the LLM is only used when they cannot classify the message."""
     result = rule_based_parse(text)
     if result is not None:
         return result
     return await llm_fallback(text)
 
-# ─── Response builder (returns dict for Liman's engine) ──────────────────────
 
 def build_response(p: ParsedIntent) -> dict:
-    """
-    Returns structured payload for the C++ engine + optional sms fallback.
-    Engine reads: intent, symbol, quantity, unit
-    SMS is returned when the engine doesn't need to respond (greetings, errors).
-    """
+    """Payload for the trading engine; `sms` is set when the bot should reply itself."""
     base = {
-        "intent":   p.intent,
-        "symbol":   p.symbol,
+        "intent": p.intent,
+        "symbol": p.symbol,
         "quantity": p.quantity,
-        "unit":     p.unit,
-        "via_llm":  p.via_llm,
-        "sms":      None,
+        "unit": p.unit,
+        "via_llm": p.via_llm,
+        "sms": None,
     }
+    is_order = p.intent in (Intent.SELL_ORDER, Intent.BUY_ORDER)
 
     if p.intent == Intent.GREETING:
         base["sms"] = MENU_TEXT
-
     elif p.intent == Intent.PRICE_QUERY and not p.symbol:
         base["sms"] = (
-            "🌾 Which crop do you want prices for? / Unataka bei ya zao gani?\n"
-            "E.g: 'Price of maize' or 'Bei ya mahindi'"
+            "Which crop do you want prices for? / Unataka bei ya zao gani?\n"
+            "E.g: 'Price of onions' or 'Bei ya vitunguu'"
         )
-
-    elif p.intent in (Intent.SELL_ORDER, Intent.BUY_ORDER) and not p.symbol:
+    elif p.intent == Intent.PRICE_QUERY and not BY_SYMBOL[p.symbol].forecastable:
         base["sms"] = (
-            "❓ Which crop? / Unauza au unanunua zao gani?\n"
+            f"Price forecasts for {p.symbol.title()} are not available yet. / "
+            "Utabiri wa bei ya zao hili haupatikani bado."
+        )
+    elif is_order and not p.symbol:
+        base["sms"] = (
+            "Which crop? / Unauza au unanunua zao gani?\n"
             "Try: 'Sell 50 bags of *maize*' or 'Uza magunia 50 ya *mahindi*'"
         )
-
+    elif is_order and p.quantity is None:
+        base["sms"] = (
+            "How much? / Kiasi gani?\n"
+            "Try: 'Sell 50 bags of maize' or 'Uza magunia 50 ya mahindi'"
+        )
     elif p.intent == Intent.UNKNOWN:
-        base["sms"] = f"❓ Sijui hiyo / I didn't understand.\n\n{MENU_TEXT}"
+        base["sms"] = f"Sijui hiyo / I didn't understand.\n\n{MENU_TEXT}"
 
     return base
-
-# ─── FastAPI route (wire into your app) ──────────────────────────────────────
-
-# from fastapi import FastAPI
-# from pydantic import BaseModel
-# app = FastAPI()
-#
-# class WebhookBody(BaseModel):
-#     from_number: str
-#     body: str
-#
-# @app.post("/webhook")
-# async def webhook(payload: WebhookBody):
-#     parsed   = await parse_intent(payload.body)
-#     response = build_response(parsed)
-#     return response

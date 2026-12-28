@@ -8,3 +8,11 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.1
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        sync: false
+      - key: SERVICE_API_KEY
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false

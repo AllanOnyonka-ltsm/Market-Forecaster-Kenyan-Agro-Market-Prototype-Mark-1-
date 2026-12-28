@@ -4,7 +4,6 @@
 
 import joblib
 import numpy as np
-import json
 
 MODEL_PATH      = "artifacts/random_forest_price_model.pkl"
 ENCODER_PATH    = "artifacts/label_encoders.pkl"
@@ -16,16 +15,14 @@ label_encoders = joblib.load(ENCODER_PATH)
 feature_cols   = joblib.load(FEATURES_PATH)
 preprocess     = joblib.load(PREPROCESS_PATH)
 
-SEP = "─" * 55
+SEP = "-" * 55
 
-# ── 1. Feature columns (training order) ──────────────────────
 print(SEP)
 print("FEATURE COLUMNS (exact training order)")
 print(SEP)
 for i, col in enumerate(feature_cols):
     print(f"  [{i:02d}] {col}")
 
-# ── 2. Preprocessing info ─────────────────────────────────────
 print(f"\n{SEP}")
 print("PREPROCESSING INFO")
 print(SEP)
@@ -36,17 +33,15 @@ else:
     print(f"  Type: {type(preprocess)}")
     print(f"  Value: {preprocess}")
 
-# ── 3. Label encoders — what categories exist per column ─────
 print(f"\n{SEP}")
-print("LABEL ENCODERS — valid categories per column")
+print("LABEL ENCODERS - valid categories per column")
 print(SEP)
 for col, enc in label_encoders.items():
     classes = list(enc.classes_)
     print(f"\n  {col} ({len(classes)} classes):")
     for cls in classes:
-        print(f"    • {cls}  →  {enc.transform([cls])[0]}")
+        print(f"    - {cls}  ->  {enc.transform([cls])[0]}")
 
-# ── 4. RF model parameters ────────────────────────────────────
 print(f"\n{SEP}")
 print("RANDOM FOREST PARAMETERS")
 print(SEP)
@@ -54,17 +49,15 @@ params = model.get_params()
 for k, v in params.items():
     print(f"  {k}: {v}")
 
-# ── 5. Feature importances ────────────────────────────────────
 print(f"\n{SEP}")
 print("FEATURE IMPORTANCES (from RF, sorted)")
 print(SEP)
 importances = model.feature_importances_
 ranked = sorted(zip(feature_cols, importances), key=lambda x: x[1], reverse=True)
 for col, imp in ranked:
-    bar = "█" * int(imp * 40)
+    bar = "#" * int(imp * 40)
     print(f"  {col:<30} {imp:.4f}  {bar}")
 
-# ── 6. Tree depth / structure ─────────────────────────────────
 print(f"\n{SEP}")
 print("MODEL STRUCTURE")
 print(SEP)
@@ -75,9 +68,8 @@ print(f"  avg tree depth: {np.mean(depths):.1f}  (min {min(depths)}, max {max(de
 print(f"  avg leaves    : {np.mean(leaves):.1f}")
 print(f"  n_features_in : {model.n_features_in_}")
 
-# ── 7. Quick sanity prediction ────────────────────────────────
 print(f"\n{SEP}")
-print("SANITY CHECK — dummy prediction with zeros")
+print("SANITY CHECK - dummy prediction with zeros")
 print(SEP)
 try:
     dummy = np.zeros((1, len(feature_cols)))
